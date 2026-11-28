@@ -3359,12 +3359,15 @@ class RemoteInstanceModelLoader(BaseModelLoader):
 
         start_get_weights_tic = time.time()
         with set_default_torch_dtype(model_config.dtype):
-            for _, tensor in model.named_parameters():
+            post_recv = getattr(model, "post_remote_instance_nccl_recv_tensor", None)
+            for name, tensor in model.named_parameters():
                 torch.distributed.broadcast(
                     tensor.data,
                     src=0,
                     group=client._model_update_group,
                 )
+                if post_recv is not None:
+                    post_recv(name, tensor.data)
             current_platform.synchronize()
 
             post_load_weights(model)
@@ -3474,8 +3477,22 @@ class RemoteModelLoader(BaseModelLoader):
             model_name = parse_model_name(url)
             rank = _checkpoint_shard_rank()
             state_dict = ShardedStateLoader._filter_subtensors(model.state_dict())
+            key_prefix = f"{model_name}/keys/rank_{rank}/"
+            existing_keys = {
+                key.removeprefix(key_prefix) for key in client.list(key_prefix)
+            }
+            stale_keys = sorted(existing_keys - state_dict.keys())
+            if stale_keys:
+                shown = ", ".join(stale_keys[:8]) + (
+                    ", ..." if len(stale_keys) > 8 else ""
+                )
+                raise ValueError(
+                    f"Remote KV prefix '{key_prefix}' already contains "
+                    f"{len(stale_keys)} key(s) not in the current model "
+                    f"({shown}); save to a fresh URL instead."
+                )
             for key, tensor in state_dict.items():
-                r_key = f"{model_name}/keys/rank_{rank}/{key}"
+                r_key = f"{key_prefix}{key}"
                 client.set(r_key, tensor)
 
             for root, _, files in os.walk(model_path):

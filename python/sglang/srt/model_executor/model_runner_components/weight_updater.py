@@ -416,6 +416,12 @@ class WeightUpdater:
                     f"{name}: expected one serialized copy per engine rank "
                     f"({copies}), got {len(tensor.values)}"
                 )
+        if load_format == "direct":
+            error = _direct_weight_update_missing_keys_error(
+                dict(self.get_model().named_parameters()), named_tensors
+            )
+            if error is not None:
+                return False, error
         rank = _engine_rank()
         named_tensors = [
             (name, _unwrap_tensor(tensor, rank=rank, device=infered_device))
@@ -518,8 +524,24 @@ def _unpaired_weight_halves_error(model: torch.nn.Module) -> Optional[str]:
     )
 
 
+def _direct_weight_update_missing_keys_error(
+    params_dict: dict[str, torch.nn.Parameter],
+    named_tensors: List[Tuple[str, Any]],
+) -> Optional[str]:
+    missing = list(
+        dict.fromkeys(name for name, _ in named_tensors if name not in params_dict)
+    )
+    if not missing:
+        return None
+    shown = ", ".join(missing[:8]) + (", ..." if len(missing) > 8 else "")
+    return f"Direct weight update contains unknown parameter(s): {shown}"
+
+
 def _model_load_weights_direct(model, named_tensors: List[Tuple[str, torch.Tensor]]):
     params_dict = dict(model.named_parameters())
+    error = _direct_weight_update_missing_keys_error(params_dict, named_tensors)
+    if error is not None:
+        raise KeyError(error)
     for name, tensor in named_tensors:
         default_weight_loader(params_dict[name], tensor)
 
